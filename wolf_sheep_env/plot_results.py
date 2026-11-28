@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 from pathlib import Path
 
 import matplotlib
@@ -274,15 +275,125 @@ def _plot_existing_metrics(data: pd.DataFrame, figures: Path) -> None:
         _save(figure, figures / "legacy_metrics", filename)
 
 
-def generate_all_plots(experiment_dir: Path) -> None:
-    """Generate all analyses supported by the columns in an experiment."""
-    data = load_results(experiment_dir)
-    figures = experiment_dir / "figures"
+def _generate_configuration_plots(data: pd.DataFrame, figures: Path) -> None:
+    """Keep the existing analyses scoped to a single parameter configuration."""
     _plot_population(data, figures)
     _plot_environment(data, figures)
     _plot_stability(data, figures)
     _plot_movement(data, figures)
     _plot_existing_metrics(data, figures)
+
+
+def _configuration_slug(name: str) -> str:
+    slug = re.sub(r"[^A-Za-z0-9_-]+", "_", name).strip("_")
+    return slug or "configuration"
+
+
+def _plot_configuration_comparison(data: pd.DataFrame, figures: Path) -> None:
+    """Create overlaid trajectories and terminal-outcome summaries by config."""
+    figures.mkdir(parents=True, exist_ok=True)
+    configurations = list(data["Configuration"].drop_duplicates())
+    metrics = _metric_columns(data, ["Sheep", "Wolves", "Grass"])
+    colors = plt.get_cmap("tab10")
+    final = (
+        data.sort_values("Step")
+        .groupby(["Configuration", "Run ID"], sort=False, as_index=False)
+        .tail(1)
+    )
+
+    summary_rows = []
+    for configuration in configurations:
+        config_data = data.loc[data["Configuration"] == configuration]
+        for metric in metrics:
+            final_values = final.loc[
+                final["Configuration"] == configuration, metric
+            ]
+            extinction_rate = np.nan
+            if metric in ("Sheep", "Wolves"):
+                extinction_rate = (
+                    extinction_summary(config_data, metric)["extinct"].mean() * 100
+                )
+            standard_deviation = final_values.std()
+            summary_rows.append(
+                {
+                    "Configuration": configuration,
+                    "Metric": metric,
+                    "Runs": final_values.count(),
+                    "Final mean": final_values.mean(),
+                    "Final standard deviation": standard_deviation,
+                    "Final mean CI95": (
+                        1.96 
+                        * (0 if pd.isna(standard_deviation) else standard_deviation)
+                        / np.sqrt(final_values.count())
+                    ),
+                    "Extinction rate (%)": extinction_rate,
+                }
+            )
+    pd.DataFrame(summary_rows).to_csv(
+        figures / "configuration_comparison_summary.csv", index=False
+    )
+
+    for metric in metrics:
+        figure, axis = plt.subplots()
+        for index, configuration in enumerate(configurations):
+            config_data = data.loc[data["Configuration"] == configuration]
+            summary = mean_confidence_interval(config_data, metric)
+            color = colors(index % 10)
+            axis.plot(
+                summary["Step"], summary["mean"], color=color, label=configuration
+            )
+            axis.fill_between(
+                summary["Step"],
+                summary["mean"] - summary["ci95"],
+                summary["mean"] + summary["ci95"],
+                color=color,
+                alpha=0.15,
+            )
+        axis.set(
+            title=f"{metric} trajectories by configuration (95% CI)",
+            xlabel="Timestep",
+            ylabel=metric,
+        )
+        axis.legend()
+        _save(figure, figures, f"{metric.lower()}_trajectories")
+
+        figure, axis = plt.subplots(
+            figsize=(max(7, len(configurations) * 1.5), 4)
+        )
+        values = [
+            final.loc[final["Configuration"] == name, metric].dropna()
+            for name in configurations
+        ]
+        axis.boxplot(values, tick_labels=configurations, showmeans=True)
+        axis.tick_params(axis="x", labelrotation=25)
+        axis.set(
+            title=f"Final {metric} by configuration",
+            xlabel="Parameter configuration",
+            ylabel=f"Final {metric}",
+        )
+        _save(figure, figures, f"{metric.lower()}_final_comparison")
+
+
+def generate_all_plots(experiment_dir: Path) -> None:
+    """Generate per-configuration analyses and comparisons when available."""
+    data = load_results(experiment_dir)
+    figures = experiment_dir / "figures"
+    if "Configuration" not in data:
+        data["Configuration"] = "baseline"
+    configurations = list(data["Configuration"].drop_duplicates())
+    if len(configurations) == 1:
+        _generate_configuration_plots(data, figures)
+        return
+
+    for index, configuration in enumerate(configurations, 1):
+        slug = f"{index:02d}_{_configuration_slug(configuration)}"
+        _generate_configuration_plots(
+            data.loc[data["Configuration"] == configuration],
+            figures / "configurations" / slug,
+        )
+    _plot_configuration_comparison(
+        data, figures / "configuration_comparison"
+    )
 
 
 def _latest_experiment(output_root: Path) -> Path:

@@ -1,0 +1,21 @@
+
+{
+  "grass regrowth 5": {
+    "grass_regrowth_time": 5
+  },
+  "grass regrowth 10": {
+    "grass_regrowth_time": 10
+  },
+  "grass regrowth 15": {
+    "grass_regrowth_time": 15
+  },
+  "grass regrowth 25": {
+    "grass_regrowth_time": 25
+  },
+  "grass regrowth 30": {
+    "grass_regrowth_time": 30
+  },
+  "grass regrowth 40": {
+    "grass_regrowth_time": 40
+  }
+}
