@@ -1,14 +1,22 @@
-"""Default parameters for environment 2"""
+"""Default parameters for the Wolf-Sheep simulation."""
 
 # Environment parameters
 GRID_WIDTH = 20
 GRID_HEIGHT = 20
-INITIAL_SHEEP = 300 # last value = 300
-INITIAL_WOLVES = 20 #last value = 3
+INITIAL_SHEEP = 300
+INITIAL_WOLVES = 20
 GRASS_ENABLED = True
 INITIAL_GRASS_PATCHES = 300
 GRASS_REGROWTH_TIME = 20
 RANDOM_SEED = 45
+EXPERIMENT_NAME = None  
+
+# Experiment execution parameters
+NUMBER_OF_RUNS = 30
+MAX_STEPS = 5000
+VISION_ENABLED = False
+SHEEP_VISION_RADIUS = 2
+WOLF_VISION_RADIUS = 2
 
 # Agent parameters
 SHEEP_REPRODUCE = 0.08

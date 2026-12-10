@@ -1,0 +1,15 @@
+{
+  "energy_cost_1": {
+    "energy_cost_per_step": 1
+  },
+  "energy_cost_3": {
+    "energy_cost_per_step": 3
+  },
+  "reproduction_threshold_60": {
+    "min_energy_to_reproduce": 60
+  },
+  "reproduction_threshold_120": {
+    "min_energy_to_reproduce": 120
+  }
+}
+

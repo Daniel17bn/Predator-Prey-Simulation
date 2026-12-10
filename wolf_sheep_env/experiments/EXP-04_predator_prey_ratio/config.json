@@ -1,0 +1,19 @@
+{
+  "sheep_150_wolves_20": {
+    "initial_wolves": 20,
+    "initial_sheep": 150
+  },
+  "sheep_300_wolves_10": {
+    "initial_wolves": 10,
+    "initial_sheep": 300
+  },
+  "sheep_300_wolves_40": {
+    "initial_wolves": 40,
+    "initial_sheep": 300
+  },
+  "sheep_600_wolves_20": {
+    "initial_wolves": 20,
+    "initial_sheep": 600
+  }
+}
+

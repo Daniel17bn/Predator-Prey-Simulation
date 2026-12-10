@@ -1,7 +1,6 @@
 from unittest.mock import patch
 
 import pytest
-
 from agents import GrassPatch, Sheep, Wolf
 from model import WolfSheep, WolfSheepScenario
 from parameters import ENERGY_COST_PER_STEP
@@ -32,6 +31,306 @@ def test_speed_is_inherited_by_offspring():
         if animal is not parent
     ][0]
     assert offspring.speed == 3
+
+
+def test_model_records_actual_birth_and_death_events():
+    model = make_model(
+        width=4,
+        height=4,
+        initial_sheep=0,
+        initial_wolves=0,
+        grass=False,
+        energy_cost_per_step=2,
+        min_energy_to_reproduce=90,
+    )
+    sheep = Sheep(
+        model, energy=1, p_reproduce=0, cell=model.grid[(0, 0)], speed=1
+    )
+    wolf = Wolf(
+        model, energy=200, p_reproduce=1, cell=model.grid[(3, 3)], speed=1
+    )
+
+    model._finish_timestep([sheep, wolf])
+    model.datacollector.collect(model)
+    events = model.datacollector.get_model_vars_dataframe().iloc[-1]
+
+    assert events["Sheep deaths"] == 1
+    assert events["Sheep births"] == 0
+    assert events["Wolves deaths"] == 0
+    assert events["Wolves births"] == 1
+
+
+def test_sheep_avoids_wolves_before_approaching_grass():
+    model = make_model(
+        width=7,
+        height=7,
+        initial_sheep=0,
+        initial_wolves=0,
+        grass=False,
+        vision_enabled=True,
+        sheep_vision_radius=3,
+    )
+    sheep = Sheep(model, cell=model.grid[(3, 3)], speed=3)
+    wolf = Wolf(model, cell=model.grid[(3, 4)], speed=1)
+    GrassPatch(model, 0, cell=model.grid[(3, 2)])
+
+    model._move_round([sheep], 1)
+
+    assert sheep.cell.coordinate in {(2, 2), (4, 2)}
+    assert sheep.cell is not wolf.cell
+
+
+def test_sheep_moves_towards_visible_grass():
+    model = make_model(
+        width=7,
+        height=7,
+        initial_sheep=0,
+        initial_wolves=0,
+        grass=False,
+        vision_enabled=True,
+        sheep_vision_radius=2,
+    )
+    sheep = Sheep(model, cell=model.grid[(3, 3)], speed=3)
+    GrassPatch(model, 0, cell=model.grid[(3, 5)])
+
+    model._move_round([sheep], 1)
+
+    assert sheep.cell.coordinate == (3, 4)
+
+
+def test_wolf_moves_towards_visible_sheep():
+    model = make_model(
+        width=7,
+        height=7,
+        initial_sheep=0,
+        initial_wolves=0,
+        grass=False,
+        wolf_vision_radius=2,
+    )
+    wolf = Wolf(model, cell=model.grid[(3, 3)], speed=3)
+    Sheep(model, cell=model.grid[(3, 5)], speed=1)
+
+    model._move_round([wolf], 1)
+
+    assert wolf.cell.coordinate == (3, 4)
+
+
+def test_animals_choose_the_nearest_visible_target():
+    model = make_model(
+        width=7,
+        height=7,
+        initial_sheep=0,
+        initial_wolves=0,
+        grass=False,
+        vision_enabled=True,
+        sheep_vision_radius=3,
+        wolf_vision_radius=3,
+    )
+    sheep = Sheep(model, cell=model.grid[(3, 3)], speed=3)
+    Wolf(model, cell=model.grid[(6, 6)], speed=1)
+    GrassPatch(model, 0, cell=model.grid[(3, 5)])
+    GrassPatch(model, 0, cell=model.grid[(3, 2)])
+
+    wolf = Wolf(model, cell=model.grid[(0, 0)], speed=3)
+    Sheep(model, cell=model.grid[(0, 2)], speed=1)
+    Sheep(model, cell=model.grid[(0, 4)], speed=1)
+
+    model._move_round([sheep, wolf], 1)
+
+    assert sheep.cell.coordinate == (3, 2)
+    assert wolf.cell.coordinate == (0, 1)
+
+
+def test_vision_respects_species_radii_and_current_positions():
+    model = make_model(
+        width=7,
+        height=7,
+        initial_sheep=0,
+        initial_wolves=0,
+        grass=False,
+        vision_enabled=True,
+        sheep_vision_radius=1,
+        wolf_vision_radius=1,
+    )
+    sheep = Sheep(model, cell=model.grid[(3, 3)], speed=3)
+    wolf = Wolf(model, cell=model.grid[(3, 5)], speed=1)
+    prey = Sheep(model, cell=model.grid[(5, 3)], speed=1)
+    hunter = Wolf(model, cell=model.grid[(5, 5)], speed=3)
+
+    assert model._vision_destination(sheep) is None
+    assert model._vision_destination(hunter) is None
+
+    wolf.cell = model.grid[(3, 4)]
+    prey.cell = model.grid[(5, 4)]
+    assert model._vision_destination(sheep) is not None
+    assert model._vision_destination(hunter) is not None
+
+
+def test_vision_uses_euclidean_not_square_radius():
+    model = make_model(
+        width=7,
+        height=7,
+        initial_sheep=0,
+        initial_wolves=0,
+        grass=False,
+        vision_enabled=True,
+        sheep_vision_radius=2,
+    )
+    sheep = Sheep(model, cell=model.grid[(3, 3)], speed=3)
+    GrassPatch(model, 0, cell=model.grid[(5, 4)])
+
+    assert model._vision_destination(sheep) is None
+
+
+def test_vision_uses_toroidal_distance():
+    model = make_model(
+        width=5,
+        height=5,
+        initial_sheep=0,
+        initial_wolves=0,
+        grass=False,
+        vision_enabled=True,
+    )
+    sheep = Sheep(model, cell=model.grid[(0, 0)], speed=3)
+    GrassPatch(model, 0, cell=model.grid[(0, 4)])
+
+    model._move_round([sheep], 1)
+
+    assert sheep.cell.coordinate == (0, 4)
+
+
+def test_equally_near_grass_targets_are_random_and_seed_reproducible():
+    def selected_targets():
+        model = make_model(
+            width=7,
+            height=7,
+            initial_sheep=0,
+            initial_wolves=0,
+            grass=False,
+            vision_enabled=True,
+            sheep_vision_radius=2,
+        )
+        origin = model.grid[(3, 3)]
+        sheep = Sheep(model, cell=origin, speed=3)
+        GrassPatch(model, 0, cell=model.grid[(3, 2)])
+        GrassPatch(model, 0, cell=model.grid[(3, 4)])
+        choices = []
+
+        for _ in range(20):
+            sheep.cell = origin
+            model._move_round([sheep], 1)
+            choices.append(sheep.cell.coordinate)
+
+        return choices
+
+    first = selected_targets()
+    second = selected_targets()
+
+    assert first == second
+    assert set(first) == {(3, 2), (3, 4)}
+
+
+def test_grass_is_consumed_only_when_sheep_reaches_its_cell():
+    model = make_model(
+        width=3,
+        height=3,
+        initial_sheep=0,
+        initial_wolves=0,
+        grass=False,
+    )
+    grass = GrassPatch(model, 0, cell=model.grid[(1, 2)], food_energy=30)
+    sheep = Sheep(model, energy=10, cell=model.grid[(1, 1)], speed=1)
+
+    model._resolve_interactions()
+
+    assert sheep.energy == 10
+    assert grass.fully_grown
+
+
+def test_vision_disabled_keeps_random_neighbor_movement():
+    model = make_model(
+        width=5,
+        height=5,
+        initial_sheep=0,
+        initial_wolves=0,
+        grass=False,
+        vision_enabled=False,
+    )
+    sheep = Sheep(model, cell=model.grid[(2, 2)], speed=3)
+    Wolf(model, cell=model.grid[(2, 3)], speed=1)
+    GrassPatch(model, 0, cell=model.grid[(2, 1)])
+
+    with patch.object(model.random, "choice", return_value=(0, 1)) as choice:
+        model._move_round([sheep], 1)
+
+    assert sheep.cell.coordinate == (2, 3)
+    choice.assert_called_once()
+
+
+def test_model_steps_with_vision_enabled_and_disabled():
+    for vision_enabled in (True, False):
+        model = make_model(
+            initial_sheep=3,
+            initial_wolves=1,
+            vision_enabled=vision_enabled,
+            max_steps=0,
+        )
+        model.step()
+
+        assert model.steps == 1
+
+
+def test_vision_uses_one_grid_state_per_round_and_recalculates_next_round():
+    model = make_model(
+        width=7,
+        height=7,
+        initial_sheep=0,
+        initial_wolves=0,
+        grass=False,
+        sheep_vision_radius=5,
+        wolf_vision_radius=5,
+    )
+    animals = [
+        Sheep(model, cell=model.grid[(0, 0)], speed=1),
+        Sheep(model, cell=model.grid[(0, 3)], speed=2),
+        Sheep(model, cell=model.grid[(6, 6)], speed=3),
+        Wolf(model, cell=model.grid[(6, 0)], speed=2),
+    ]
+    grass = GrassPatch(model, 0, cell=model.grid[(3, 3)])
+    original_vision_destination = model._vision_destination
+    observed_by_round = {1: [], 2: [], 3: []}
+    current_round = 1
+
+    def grid_state():
+        return tuple(
+            (agent.unique_id, agent.cell.coordinate)
+            for agent in (*animals, grass)
+        )
+
+    def record_vision(animal):
+        observed_by_round[current_round].append((animal, grid_state()))
+        return original_vision_destination(animal)
+
+    previous_round_state = None
+    with patch.object(model, "_vision_destination", side_effect=record_vision):
+        for current_round in (1, 2, 3):
+            start_state = grid_state()
+            if previous_round_state is not None:
+                assert start_state == previous_round_state
+
+            model._move_round(animals, current_round)
+
+            observations = observed_by_round[current_round]
+            expected_movers = [
+                animal
+                for animal in animals
+                if animal.speed >= 4 - current_round
+            ]
+            assert [animal for animal, _ in observations] == expected_movers
+            assert {state for _, state in observations} == {start_state}
+
+            previous_round_state = grid_state()
+            assert previous_round_state != start_state
 
 
 def test_speed_schedule_and_moore_wrapping():

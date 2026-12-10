@@ -3,7 +3,26 @@ import json
 import pytest
 
 from plot_results import load_results
-from run_simulation import run_experiment, run_one_simulation
+from run_simulation import (
+    create_experiment_directory,
+    run_experiment,
+    run_one_simulation,
+)
+
+
+def test_create_experiment_directory_uses_custom_name_and_avoids_collisions(tmp_path):
+    first = create_experiment_directory(tmp_path, "named_run")
+    second = create_experiment_directory(tmp_path, "named_run")
+
+    assert first.name == "experiment_named_run"
+    assert second.name == "experiment_named_run_01"
+
+
+def test_create_experiment_directory_rejects_path_names(tmp_path):
+    with pytest.raises(ValueError, match="experiment_name"):
+        create_experiment_directory(tmp_path, "..\\outside")
+
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_run_one_simulation_records_configuration_and_overrides():
@@ -26,7 +45,9 @@ def test_run_experiment_compares_configurations_with_shared_seeds(tmp_path):
         number_of_runs=2,
         max_steps=0,
         configurations={"lower reproduction": {"sheep_reproduce": 0.02}},
+        experiment_name="custom_test",
     )
+    assert experiment_dir.name == "experiment_custom_test"
 
     results = load_results(experiment_dir)
     baseline_seeds = results.loc[

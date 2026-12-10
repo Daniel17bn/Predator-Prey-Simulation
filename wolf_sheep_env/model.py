@@ -11,28 +11,31 @@ Replication of the model found in NetLogo:
 
 import math
 
+from agents import GrassPatch, Sheep, Wolf
 from mesa import Model
 from mesa.datacollection import DataCollector
 from mesa.discrete_space import OrthogonalVonNeumannGrid
-from agents import GrassPatch, Sheep, Wolf
 from mesa.experimental.scenarios import Scenario
 from parameters import (
     ENERGY_COST_PER_STEP,
-    GRASS_ENABLED,
-    GRID_HEIGHT,
-    GRID_WIDTH,
-    INITIAL_SHEEP,
-    INITIAL_WOLVES,
-    INITIAL_GRASS_PATCHES,
-    GRASS_REGROWTH_TIME,
-    MIN_ENERGY_TO_REPRODUCE,
-    RANDOM_SEED,
-    SHEEP_STARTING_ENERGY,
-    WOLF_STARTING_ENERGY,
     ENERGY_FROM_FOOD_SHEEP,
     ENERGY_FROM_FOOD_WOLF,
+    GRASS_ENABLED,
+    GRASS_REGROWTH_TIME,
+    GRID_HEIGHT,
+    GRID_WIDTH,
+    INITIAL_GRASS_PATCHES,
+    INITIAL_SHEEP,
+    INITIAL_WOLVES,
+    MIN_ENERGY_TO_REPRODUCE,
+    RANDOM_SEED,
     SHEEP_REPRODUCE,
+    SHEEP_STARTING_ENERGY,
+    SHEEP_VISION_RADIUS,
+    VISION_ENABLED,
     WOLF_REPRODUCE,
+    WOLF_STARTING_ENERGY,
+    WOLF_VISION_RADIUS,
 )
 
 MOORE_DIRECTIONS = (
@@ -85,6 +88,9 @@ class WolfSheepScenario(Scenario):
     energy_from_food_wolf: float = ENERGY_FROM_FOOD_WOLF
     energy_cost_per_step: float = ENERGY_COST_PER_STEP
     min_energy_to_reproduce: float = MIN_ENERGY_TO_REPRODUCE
+    vision_enabled: bool = VISION_ENABLED
+    sheep_vision_radius: float = SHEEP_VISION_RADIUS
+    wolf_vision_radius: float = WOLF_VISION_RADIUS
     rng: int = RANDOM_SEED
 
 
@@ -127,6 +133,10 @@ class WolfSheep(Model):
             raise ValueError("energy_cost_per_step cannot be negative.")
         if scenario.min_energy_to_reproduce < 0:
             raise ValueError("min_energy_to_reproduce cannot be negative.")
+        if scenario.sheep_vision_radius < 0:
+            raise ValueError("sheep_vision_radius cannot be negative.")
+        if scenario.wolf_vision_radius < 0:
+            raise ValueError("wolf_vision_radius cannot be negative.")
 
         if scenario.rng is None:
             scenario.rng = RANDOM_SEED
@@ -141,6 +151,9 @@ class WolfSheep(Model):
         self.grass = scenario.grass
         self.energy_cost_per_step = scenario.energy_cost_per_step
         self.min_energy_to_reproduce = scenario.min_energy_to_reproduce
+        self.vision_enabled = scenario.vision_enabled
+        self.sheep_vision_radius = scenario.sheep_vision_radius
+        self.wolf_vision_radius = scenario.wolf_vision_radius
 
         # Create grid using experimental cell space
         self.grid = OrthogonalVonNeumannGrid(
@@ -172,6 +185,14 @@ class WolfSheep(Model):
                     )
                 )
 
+        for species in ("Sheep", "Wolves"):
+            for event in ("births", "deaths"):
+                model_reporters[f"{species} {event}"] = (
+                    lambda m, species=species, event=event: m._step_events[
+                        (species, event)
+                    ]
+                )
+
         model_reporters["Grass"] = lambda m: sum(
             patch.fully_grown
             for patch in m.agents_by_type.get(GrassPatch, ())
@@ -181,6 +202,11 @@ class WolfSheep(Model):
         )
 
         self.datacollector = DataCollector(model_reporters)
+        self._step_events = {
+            (species, event): 0
+            for species in ("Sheep", "Wolves")
+            for event in ("births", "deaths")
+        }
 
         # Create sheep:
         Sheep.create_agents(
@@ -252,6 +278,9 @@ class WolfSheep(Model):
 
     def step(self):
         """Execute one step of the model."""
+        for event in self._step_events:
+            self._step_events[event] = 0
+
         animals = [
             *list(self.agents_by_type.get(Sheep, ())),
             *list(self.agents_by_type.get(Wolf, ())),
@@ -283,17 +312,151 @@ class WolfSheep(Model):
 
             # Decisions use the original positions until all are collected.
             row, column = animal.cell.coordinate
-            row_offset, column_offset = self.random.choice(MOORE_DIRECTIONS)
-            destination = (
-                (row + row_offset) % self.height,
-                (column + column_offset) % self.width,
-            )
-            destinations[animal] = self.grid[destination]
+            destination = self._vision_destination(animal)
+            if destination is None:
+                row_offset, column_offset = self.random.choice(MOORE_DIRECTIONS)
+                destination = self.grid[
+                    (
+                        (row + row_offset) % self.height,
+                        (column + column_offset) % self.width,
+                    )
+                ]
+            destinations[animal] = destination
 
         # Applying destinations afterward makes movement simultaneous.
         for animal, destination in destinations.items():
             if animal.cell is not None:
                 animal.cell = destination
+
+    def _vision_destination(self, animal):
+        """Return a target-directed destination, or None for random movement."""
+        if not self.vision_enabled:
+            return None
+
+        if isinstance(animal, Sheep):
+            wolves = self._visible_targets(
+                animal, Wolf, self.sheep_vision_radius
+            )
+            if wolves:
+                return self._best_neighbor(
+                    animal,
+                    [wolf.cell.coordinate for wolf in wolves],
+                    maximize=True,
+                )
+
+            grass = self._visible_targets(
+                animal, GrassPatch, self.sheep_vision_radius
+            )
+            if grass:
+                target = self._nearest_target(animal, grass)
+                return self._best_neighbor(
+                    animal, [target.cell.coordinate]
+                )
+
+        elif isinstance(animal, Wolf):
+            sheep = self._visible_targets(
+                animal, Sheep, self.wolf_vision_radius
+            )
+            if sheep:
+                target = self._nearest_target(animal, sheep)
+                return self._best_neighbor(
+                    animal, [target.cell.coordinate]
+                )
+
+        return None
+
+    def _visible_targets(self, animal, target_type, radius):
+        """Find current targets within toroidal Euclidean vision distance."""
+        origin = animal.cell.coordinate
+        radius_squared = radius**2
+        row_range = min(math.ceil(radius), self.height // 2)
+        column_range = min(math.ceil(radius), self.width // 2)
+        visited_cells = set()
+        targets = []
+
+        for row_offset in range(-row_range, row_range + 1):
+            for column_offset in range(-column_range, column_range + 1):
+                coordinate = (
+                    (origin[0] + row_offset) % self.height,
+                    (origin[1] + column_offset) % self.width,
+                )
+                if coordinate in visited_cells:
+                    continue
+                visited_cells.add(coordinate)
+
+                if self._distance_squared(origin, coordinate) > radius_squared:
+                    continue
+
+                for target in self.grid[coordinate].agents:
+                    if not isinstance(target, target_type):
+                        continue
+                    if isinstance(target, GrassPatch) and not target.fully_grown:
+                        continue
+                    targets.append(target)
+
+        return targets
+
+    def _nearest_target(self, animal, targets):
+        """Select a nearest target, randomly breaking equal-distance ties."""
+        origin = animal.cell.coordinate
+        distances = [
+            (self._distance_squared(origin, target.cell.coordinate), target)
+            for target in targets
+        ]
+        minimum_distance = min(distance for distance, _ in distances)
+        nearest = [
+            target
+            for distance, target in distances
+            if distance == minimum_distance
+        ]
+        return nearest[0] if len(nearest) == 1 else self.random.choice(nearest)
+
+    def _best_neighbor(self, animal, target_coordinates, maximize=False):
+        """Choose the neighboring cell closest to targets or furthest from them."""
+        row, column = animal.cell.coordinate
+        coordinates = list(
+            dict.fromkeys(
+                (
+                    (row + row_offset) % self.height,
+                    (column + column_offset) % self.width,
+                )
+                for row_offset, column_offset in MOORE_DIRECTIONS
+            )
+        )
+        distances = [
+            (
+                min(
+                    self._distance_squared(coordinate, target)
+                    for target in target_coordinates
+                ),
+                coordinate,
+            )
+            for coordinate in coordinates
+        ]
+        best_distance = (
+            max(distance for distance, _ in distances)
+            if maximize
+            else min(distance for distance, _ in distances)
+        )
+        best_coordinates = [
+            coordinate
+            for distance, coordinate in distances
+            if distance == best_distance
+        ]
+        destination = (
+            best_coordinates[0]
+            if len(best_coordinates) == 1
+            else self.random.choice(best_coordinates)
+        )
+        return self.grid[destination]
+
+    def _distance_squared(self, first, second):
+        """Return squared Euclidean distance using toroidal grid deltas."""
+        row_delta = abs(first[0] - second[0])
+        column_delta = abs(first[1] - second[1])
+        row_delta = min(row_delta, self.height - row_delta)
+        column_delta = min(column_delta, self.width - column_delta)
+        return row_delta**2 + column_delta**2
 
     def _resolve_interactions(self):
         """Resolve grass consumption and predation after a movement round."""
@@ -345,6 +508,7 @@ class WolfSheep(Model):
                         wolf.energy += energy_share
                         wolf.has_eaten = True
                     for prey in living_sheep:
+                        self._step_events[("Sheep", "deaths")] += 1
                         prey.remove()
                 else:
                     # When prey is plentiful, each wolf gets one distinct
@@ -356,6 +520,7 @@ class WolfSheep(Model):
                     for wolf, prey in zip(eligible_wolves, selected_sheep):
                         wolf.energy += wolf.energy_from_food
                         wolf.has_eaten = True
+                        self._step_events[("Sheep", "deaths")] += 1
                         prey.remove()
 
     def _finish_timestep(self, animals):
@@ -367,6 +532,8 @@ class WolfSheep(Model):
             # Movement rounds do not add extra energy costs.
             animal.energy -= self.energy_cost_per_step
             if animal.energy < 0:
+                species = "Sheep" if isinstance(animal, Sheep) else "Wolves"
+                self._step_events[(species, "deaths")] += 1
                 animal.remove()
 
         for animal in animals:
@@ -377,3 +544,5 @@ class WolfSheep(Model):
             ):
                 # The snapshot excludes offspring from this timestep's rounds.
                 animal.spawn_offspring()
+                species = "Sheep" if isinstance(animal, Sheep) else "Wolves"
+                self._step_events[(species, "births")] += 1

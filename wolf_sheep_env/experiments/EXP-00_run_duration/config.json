@@ -1,0 +1,14 @@
+{
+  "duration_1000_steps": {
+    "max_steps": 1000
+  },
+  "duration_2500_steps": {
+    "max_steps": 2500
+  },
+  "duration_7500_steps": {
+    "max_steps": 7500
+  },
+  "duration_10000_steps": {
+    "max_steps": 10000
+  }
+}

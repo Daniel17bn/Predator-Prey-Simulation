@@ -1,0 +1,19 @@
+{
+  "regrowth_10_sheep_004": {
+    "grass_regrowth_time": 10,
+    "sheep_reproduce": 0.04
+  },
+  "regrowth_10_sheep_012": {
+    "grass_regrowth_time": 10,
+    "sheep_reproduce": 0.12
+  },
+  "regrowth_30_sheep_004": {
+    "grass_regrowth_time": 30,
+    "sheep_reproduce": 0.04
+  },
+  "regrowth_30_sheep_012": {
+    "grass_regrowth_time": 30,
+    "sheep_reproduce": 0.12
+  }
+}
+

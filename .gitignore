@@ -13,6 +13,7 @@ env/
 
 # Test, coverage, and type-checker caches
 .pytest_cache/
+.ruff_cache/
 wolf_sheep_env/simulation_output/
 .coverage
 .coverage.*
