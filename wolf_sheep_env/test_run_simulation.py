@@ -1,7 +1,7 @@
 import json
 
+import pandas as pd
 import pytest
-
 from plot_results import load_results
 from run_simulation import (
     create_experiment_directory,
@@ -39,11 +39,24 @@ def test_run_one_simulation_records_configuration_and_overrides():
     assert result.loc[0, "param_initial_sheep"] == 5
 
 
-def test_run_experiment_compares_configurations_with_shared_seeds(tmp_path):
+def test_run_one_simulation_reports_completed_steps():
+    progress_updates = []
+
+    run_one_simulation(
+        1,
+        123,
+        max_steps=5,
+        progress_callback=progress_updates.append,
+    )
+
+    assert sum(progress_updates) == 5
+
+
+def test_run_experiment_compares_configurations_with_shared_seeds(tmp_path, capsys):
     experiment_dir = run_experiment(
         output_root=tmp_path,
         number_of_runs=2,
-        max_steps=0,
+        max_steps=1,
         configurations={"lower reproduction": {"sheep_reproduce": 0.02}},
         experiment_name="custom_test",
     )
@@ -75,6 +88,26 @@ def test_run_experiment_compares_configurations_with_shared_seeds(tmp_path):
     assert (
         experiment_dir / "figures" / "configurations" / "01_baseline"
     ).is_dir()
+    assert (experiment_dir / "analysis" / "survival_curves.csv").exists()
+    per_configuration_survival = (
+        experiment_dir
+        / "analysis"
+        / "configurations"
+        / "01_baseline"
+        / "survival_curves.csv"
+    )
+    assert per_configuration_survival.exists()
+    comparison = pd.read_csv(
+        comparison_dir / "configuration_comparison_summary.csv"
+    )
+    assert comparison["Final timestep"].eq(1).all()
+    assert "Final mean 95% CI lower" in comparison
+    assert "Both species survival 95% CI upper (%)" in comparison
+    progress_output = capsys.readouterr().err
+    assert "100%" in progress_output
+    assert "config=lower reproduction" in progress_output
+    assert "run=2/2" in progress_output
+    assert "step=1/1" in progress_output
 
 
 def test_run_experiment_rejects_unknown_parameters_before_creating_output(tmp_path):

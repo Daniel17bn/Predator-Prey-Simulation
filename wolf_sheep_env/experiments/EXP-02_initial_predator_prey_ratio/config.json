@@ -1,0 +1,14 @@
+{
+  "wolves_5_ratio_1_to_60": {
+    "initial_wolves": 5
+  },
+  "wolves_10_ratio_1_to_30": {
+    "initial_wolves": 10
+  },
+  "wolves_40_ratio_2_to_15": {
+    "initial_wolves": 40
+  },
+  "wolves_60_ratio_1_to_5": {
+    "initial_wolves": 60
+  }
+}

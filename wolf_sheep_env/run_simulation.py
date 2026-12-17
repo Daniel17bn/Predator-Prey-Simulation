@@ -5,12 +5,13 @@ from __future__ import annotations
 import json
 import random
 import subprocess
-from time import perf_counter
+from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Mapping
+from time import perf_counter
 
 import pandas as pd
+from tqdm import tqdm
 
 from model import WolfSheep, WolfSheepScenario
 from parameters import EXPERIMENT_NAME, MAX_STEPS, NUMBER_OF_RUNS, RANDOM_SEED
@@ -73,16 +74,25 @@ def run_one_simulation(
     parameters: Mapping[str, object] | None = None,
     configuration: str = "baseline",
     max_steps: int = MAX_STEPS,
+    progress_callback: Callable[[int], None] | None = None,
 ) -> pd.DataFrame:
     """Run one seeded simulation with optional scenario parameter overrides."""
     started = perf_counter()
     scenario = WolfSheepScenario(rng=seed, **(parameters or {}))
     model = WolfSheep(scenario=scenario)
 
+    progress_interval = max(1, max_steps // 100)
+    steps_completed = 0
     for _ in range(max_steps):
         if not model.running:
             break
         model.step()
+        steps_completed += 1
+        if progress_callback and steps_completed % progress_interval == 0:
+            progress_callback(progress_interval)
+    remaining_steps = steps_completed % progress_interval
+    if progress_callback and remaining_steps:
+        progress_callback(remaining_steps)
 
     data = model.datacollector.get_model_vars_dataframe().reset_index()
     data = data.rename(columns={data.columns[0]: "Step"})
@@ -148,6 +158,7 @@ def run_experiment(
     experiment_name: str | None = EXPERIMENT_NAME,
     experiment_id: str | None = None,
     master_seed: int = RANDOM_SEED,
+    show_progress: bool = True,
 ) -> Path:
     """Compare named parameter overrides with the default baseline.
 
@@ -182,18 +193,56 @@ def run_experiment(
             raise ValueError(f"max_steps for configuration {name!r} must be non-negative")
 
     seeds = experiment_seeds(number_of_runs, master_seed)
-    parameter_sets = {"baseline": {"max_steps": max_steps}, **configurations}
-    frames = [
-        run_one_simulation(
-            run_id,
-            seed,
-            parameters={key: value for key, value in parameters.items() if key != "max_steps"},
-            configuration=name,
-            max_steps=int(parameters.get("max_steps", max_steps)),
-        )
-        for name, parameters in parameter_sets.items()
-        for run_id, seed in enumerate(seeds, 1)
-    ]
+    parameter_sets = {"baseline": {}, **configurations}
+    frames = []
+    total_steps = sum(
+        int(parameters.get("max_steps", max_steps))
+        for parameters in parameter_sets.values()
+    ) * number_of_runs
+    with tqdm(
+        total=total_steps,
+        desc="Experiment progress",
+        unit="step",
+        disable=not show_progress,
+    ) as progress:
+        for name, parameters in parameter_sets.items():
+            run_max_steps = int(parameters.get("max_steps", max_steps))
+            for run_id, seed in enumerate(seeds, start=1):
+                steps_completed = 0
+
+                def set_run_status() -> None:
+                    progress.set_postfix_str(
+                        f"config={name} | run={run_id}/{number_of_runs} | "
+                        f"step={steps_completed}/{run_max_steps}",
+                        refresh=False,
+                    )
+
+                set_run_status()
+
+                def report_step_progress(step_count: int) -> None:
+                    nonlocal steps_completed
+                    steps_completed += step_count
+                    set_run_status()
+                    progress.update(step_count)
+
+                frames.append(
+                    run_one_simulation(
+                        run_id,
+                        seed,
+                        parameters={
+                            key: value
+                            for key, value in parameters.items()
+                            if key != "max_steps"
+                        },
+                        configuration=name,
+                        max_steps=run_max_steps,
+                        progress_callback=(
+                            report_step_progress if show_progress else None
+                        ),
+                    )
+                )
+                progress.update(run_max_steps - steps_completed)
+
     results = pd.concat(frames, ignore_index=True)
     experiment_dir = create_experiment_directory(
         output_root, experiment_name, experiment_id

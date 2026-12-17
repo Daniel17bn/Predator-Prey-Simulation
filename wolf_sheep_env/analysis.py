@@ -11,6 +11,7 @@ from scipy.stats import t
 
 POPULATIONS = ("Sheep", "Wolves")
 LONG_TERM_WINDOW = 1000
+SURVIVAL_METRICS = ("Sheep", "Wolves", "Both species")
 
 
 def mean_confidence_interval(data: pd.DataFrame, column: str) -> pd.DataFrame:
@@ -110,6 +111,168 @@ def _wilson_interval(successes: int, total: int) -> tuple[float, float]:
     return center - margin, center + margin
 
 
+def wilson_confidence_interval(successes: int, total: int) -> tuple[float, float]:
+    """Return a two-sided 95% Wilson interval for a binomial proportion."""
+    return _wilson_interval(successes, total)
+
+
+def build_factorial_comparison_tables(
+    data: pd.DataFrame, bootstrap_samples: int = 4000
+) -> dict[str, pd.DataFrame]:
+    """Summarize paired simple effects for a two-factor numeric design."""
+    if bootstrap_samples <= 0:
+        raise ValueError("bootstrap_samples must be positive")
+    factors = [
+        column
+        for column in data.columns
+        if column.startswith("param_")
+        and pd.api.types.is_numeric_dtype(data[column])
+        and not pd.api.types.is_bool_dtype(data[column])
+        and data[column].nunique(dropna=True) > 1
+        and data.groupby("Configuration")[column].nunique(dropna=True).le(1).all()
+    ]
+    if len(factors) != 2 or "Configuration" not in data:
+        return {}
+
+    factor_a, factor_b = factors
+    comparison_horizon = int(data.groupby("Configuration")["Step"].max().min())
+    outcomes: dict[tuple[float, float], dict[int, dict[str, float]]] = {}
+    for configuration, group in data.groupby("Configuration", sort=False):
+        if group[[factor_a, factor_b]].drop_duplicates().shape[0] != 1:
+            raise ValueError(
+                f"Configuration {configuration!r} has multiple factorial settings"
+            )
+        settings = group.iloc[0]
+        level_a, level_b = settings[factor_a], settings[factor_b]
+        cell = outcomes.setdefault((level_a, level_b), {})
+        for seed, run in group.groupby("Seed", sort=True):
+            if run["Run ID"].nunique() != 1 or seed in cell:
+                raise ValueError(
+                    f"Configuration {configuration!r} must have one run per seed"
+                )
+            run = run.loc[run["Step"] <= comparison_horizon].sort_values("Step")
+            if run.empty or run["Step"].max() < comparison_horizon:
+                raise ValueError(
+                    f"Run for configuration {configuration!r}, seed {seed} "
+                    f"does not reach common horizon {comparison_horizon}"
+                )
+            sheep_extinction = run.loc[run["Sheep"] <= 0, "Step"]
+            wolf_extinction = run.loc[run["Wolves"] <= 0, "Step"]
+            extinction_times = [
+                values.iloc[0]
+                for values in (sheep_extinction, wolf_extinction)
+                if not values.empty
+            ]
+            duration = (
+                min(extinction_times) if extinction_times else comparison_horizon
+            )
+            final = run.iloc[-1]
+            cell[int(seed)] = {
+                "Both species survive (%)": float(
+                    final["Sheep"] > 0 and final["Wolves"] > 0
+                )
+                * 100,
+                "Coexistence duration (steps; capped at horizon)": float(duration),
+            }
+
+    cell_rows = []
+    for (level_a, level_b), seeds in outcomes.items():
+        if not seeds:
+            continue
+        row = {
+            factor_a: level_a,
+            factor_b: level_b,
+            "Comparison horizon": comparison_horizon,
+            "Runs": len(seeds),
+        }
+        for metric in (
+            "Both species survive (%)",
+            "Coexistence duration (steps; capped at horizon)",
+        ):
+            values = np.array([run[metric] for run in seeds.values()], dtype=float)
+            if metric == "Both species survive (%)":
+                successes = int(np.count_nonzero(values))
+                lower, upper = wilson_confidence_interval(successes, len(values))
+                row[metric] = values.mean()
+                row["95% CI lower " + metric] = lower * 100
+                row["95% CI upper " + metric] = upper * 100
+            else:
+                mean, lower, upper, _ = _ci_for_values(values)
+                row["Mean " + metric] = mean
+                row["Median " + metric] = float(np.median(values))
+                row["95% CI lower " + metric] = lower
+                row["95% CI upper " + metric] = upper
+        cell_rows.append(row)
+
+    effect_rows = []
+    rng = np.random.default_rng(45)
+    levels = {
+        factor_a: sorted({cell[0] for cell in outcomes}),
+        factor_b: sorted({cell[1] for cell in outcomes}),
+    }
+    for factor, other_factor in ((factor_a, factor_b), (factor_b, factor_a)):
+        factor_index = 0 if factor == factor_a else 1
+        for other_level in levels[other_factor]:
+            for index, level_a in enumerate(levels[factor]):
+                for level_b in levels[factor][index + 1 :]:
+                    cell_a = (
+                        (level_a, other_level)
+                        if factor_index == 0
+                        else (other_level, level_a)
+                    )
+                    cell_b = (
+                        (level_b, other_level)
+                        if factor_index == 0
+                        else (other_level, level_b)
+                    )
+                    if cell_a not in outcomes or cell_b not in outcomes:
+                        continue
+                    shared_seeds = sorted(
+                        set(outcomes[cell_a]) & set(outcomes[cell_b])
+                    )
+                    if not shared_seeds:
+                        continue
+                    for metric in (
+                        "Both species survive (%)",
+                        "Coexistence duration (steps; capped at horizon)",
+                    ):
+                        differences = np.array(
+                            [
+                                outcomes[cell_b][seed][metric]
+                                - outcomes[cell_a][seed][metric]
+                                for seed in shared_seeds
+                            ],
+                            dtype=float,
+                        )
+                        estimate = float(differences.mean())
+                        samples = rng.choice(
+                            differences,
+                            size=(bootstrap_samples, len(differences)),
+                            replace=True,
+                        ).mean(axis=1)
+                        lower, upper = np.quantile(samples, [0.025, 0.975])
+                        effect_rows.append(
+                            {
+                                "Factor": factor.removeprefix("param_"),
+                                "Other factor": other_factor.removeprefix("param_"),
+                                "Other factor level": other_level,
+                                "Level A": level_a,
+                                "Level B": level_b,
+                                "Comparison horizon": comparison_horizon,
+                                "Metric": metric,
+                                "Difference (B minus A)": estimate,
+                                "Paired runs": len(shared_seeds),
+                                "95% bootstrap CI lower": lower,
+                                "95% bootstrap CI upper": upper,
+                            }
+                        )
+
+    return {
+        "factorial_cell_summary": pd.DataFrame(cell_rows),
+        "factorial_effects": pd.DataFrame(effect_rows),
+    }
+
+
 def _long_term_summary(data: pd.DataFrame) -> pd.DataFrame:
     rows = []
     last_step = int(data["Step"].max())
@@ -167,6 +330,7 @@ def build_analysis_tables(
         if "Run duration seconds" in run:
             row["Run duration seconds"] = run["Run duration seconds"].iloc[0]
         extinctions = {}
+        extinction_times = {}
         for column in POPULATIONS:
             values = run[column]
             extinct = values <= 0
@@ -174,6 +338,7 @@ def build_analysis_tables(
                 run.loc[extinct, "Step"].iloc[0] if extinct.any() else np.nan
             )
             extinctions[column] = bool(extinct.any())
+            extinction_times[column] = extinction_time
             row.update(
                 {
                     f"Final {column}": values.iloc[-1],
@@ -186,6 +351,16 @@ def build_analysis_tables(
                     ),
                 }
             )
+        coexistence_ended = [
+            timestep
+            for timestep in extinction_times.values()
+            if not pd.isna(timestep)
+        ]
+        coexistence_end = min(coexistence_ended) if coexistence_ended else np.nan
+        row["Coexistence ended timestep"] = coexistence_end
+        row["Coexistence duration (steps; capped at horizon)"] = (
+            coexistence_end if not pd.isna(coexistence_end) else run["Step"].max()
+        )
         row["Both species survive to final timestep"] = not any(
             extinctions.values()
         )
@@ -445,11 +620,24 @@ def build_analysis_tables(
             }
         ]
     )
+    survival_rows = []
+    both = data[["Run ID", "Seed", "Step", "Sheep", "Wolves"]].copy()
+    both["Both species"] = ((both["Sheep"] > 0) & (both["Wolves"] > 0)).astype(int)
+    for metric in SURVIVAL_METRICS:
+        curve_data = both if metric == "Both species" else data
+        curve = kaplan_meier_summary(curve_data, metric)
+        curve.insert(0, "Species", metric)
+        if "Configuration" in data:
+            curve.insert(0, "Configuration", data["Configuration"].iloc[0])
+        else:
+            curve.insert(0, "Configuration", "baseline")
+        survival_rows.append(curve)
     return {
         "per_run_summary": per_run,
         "aggregate_statistics": pd.DataFrame(aggregate_rows),
         "time_series_summary": time_series,
         "long_term_trends": long_term,
+        "survival_curves": pd.concat(survival_rows, ignore_index=True),
         "analysis_metadata": metadata,
     }
 
@@ -464,15 +652,18 @@ def write_analysis_outputs(data: pd.DataFrame, output_dir: Path) -> dict[str, pd
 
 
 def kaplan_meier_summary(data: pd.DataFrame, column: str) -> pd.DataFrame:
-    """Calculate a discrete Kaplan-Meier survival curve with right censoring."""
+    """Calculate a discrete Kaplan-Meier curve and Greenwood log-log 95% CI."""
     observations = extinction_summary(data, column)
     final_step = int(observations["last_step"].max())
     duration = observations["extinction_time"].where(
         observations["extinct"], observations["last_step"]
     )
     survival = 1.0
+    greenwood_sum = 0.0
+    event_steps = observations.loc[observations["extinct"], "extinction_time"]
+    steps = sorted({0, final_step, *(int(step) for step in event_steps)})
     rows = []
-    for step in range(final_step + 1):
+    for step in steps:
         at_risk = int((duration >= step).sum())
         events = int(
             (
@@ -482,11 +673,29 @@ def kaplan_meier_summary(data: pd.DataFrame, column: str) -> pd.DataFrame:
         )
         if at_risk and events:
             survival *= 1 - events / at_risk
+            if at_risk > events:
+                greenwood_sum += events / (at_risk * (at_risk - events))
+
+        if survival <= 0:
+            lower = upper = 0.0
+        elif survival >= 1 or greenwood_sum == 0:
+            lower = upper = survival
+        else:
+            log_log_survival = np.log(-np.log(survival))
+            standard_error = np.sqrt(greenwood_sum) / abs(np.log(survival))
+            lower = np.exp(
+                -np.exp(log_log_survival + 1.959963984540054 * standard_error)
+            )
+            upper = np.exp(
+                -np.exp(log_log_survival - 1.959963984540054 * standard_error)
+            )
         rows.append(
             {
                 "Step": step,
                 "Survival probability": survival,
                 "Survival percentage": survival * 100,
+                "95% CI lower": lower,
+                "95% CI upper": upper,
                 "Number at risk": at_risk,
                 "Extinctions at timestep": events,
             }

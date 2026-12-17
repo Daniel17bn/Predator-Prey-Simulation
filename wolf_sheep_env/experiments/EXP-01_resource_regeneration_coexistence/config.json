@@ -1,0 +1,34 @@
+{
+  "grass_150_regrowth_5": {
+    "initial_grass_patches": 150,
+    "grass_regrowth_time": 5
+  },
+  "grass_150_regrowth_20": {
+    "initial_grass_patches": 150,
+    "grass_regrowth_time": 20
+  },
+  "grass_150_regrowth_40": {
+    "initial_grass_patches": 150,
+    "grass_regrowth_time": 40
+  },
+  "grass_300_regrowth_5": {
+    "initial_grass_patches": 300,
+    "grass_regrowth_time": 5
+  },
+  "grass_300_regrowth_40": {
+    "initial_grass_patches": 300,
+    "grass_regrowth_time": 40
+  },
+  "grass_400_regrowth_5": {
+    "initial_grass_patches": 400,
+    "grass_regrowth_time": 5
+  },
+  "grass_400_regrowth_20": {
+    "initial_grass_patches": 400,
+    "grass_regrowth_time": 20
+  },
+  "grass_400_regrowth_40": {
+    "initial_grass_patches": 400,
+    "grass_regrowth_time": 40
+  }
+}

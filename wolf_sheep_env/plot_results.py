@@ -13,15 +13,16 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-from matplotlib.cm import ScalarMappable
-from matplotlib.colors import Normalize
-
 from analysis import (
+    build_factorial_comparison_tables,
     extinction_summary,
     kaplan_meier_summary,
     mean_confidence_interval,
+    wilson_confidence_interval,
     write_analysis_outputs,
 )
+from matplotlib.cm import ScalarMappable
+from matplotlib.colors import Normalize
 
 SPECIES_COLORS = {"Sheep": "#0072B2", "Wolves": "#D55E00", "Grass": "#009E73"}
 REQUIRED_COLUMNS = {"Run ID", "Seed", "Step"}
@@ -480,20 +481,13 @@ def _plot_stability(
     _save(figure, stability, "extinction_times")
 
     figure, axis = plt.subplots(figsize=(9, 5))
-    risk_steps = list(range(0, int(data["Step"].max()) + 1, 1000))
-    if risk_steps[-1] != int(data["Step"].max()):
-        risk_steps.append(int(data["Step"].max()))
-    risk_table = []
-    curves = [
-        ("Sheep", data, "#0072B2"),
-        ("Wolves", data, "#D55E00"),
-    ]
-    both = data[["Run ID", "Seed", "Step", "Sheep", "Wolves"]].copy()
-    both["Both alive"] = ((both["Sheep"] > 0) & (both["Wolves"] > 0)).astype(int)
-    curves.append(("Both species", both.rename(columns={"Both alive": "Both"}), "#009E73"))
-    for label, curve_data, color in curves:
-        metric = label if label != "Both species" else "Both"
-        survival = kaplan_meier_summary(curve_data, metric)
+    survival_tables = tables["survival_curves"]
+    for label, color in (
+        ("Sheep", "#0072B2"),
+        ("Wolves", "#D55E00"),
+        ("Both species", "#009E73"),
+    ):
+        survival = survival_tables.loc[survival_tables["Species"] == label]
         axis.step(
             survival["Step"],
             survival["Survival percentage"],
@@ -501,29 +495,21 @@ def _plot_stability(
             color=color,
             label=label,
         )
-        at_risk = survival.set_index("Step")["Number at risk"]
-        risk_table.append(
-            [int(at_risk.loc[step]) if step in at_risk.index else 0 for step in risk_steps]
+        axis.fill_between(
+            survival["Step"],
+            survival["95% CI lower"] * 100,
+            survival["95% CI upper"] * 100,
+            step="post",
+            color=color,
+            alpha=0.15,
         )
     axis.set(
-        title="Species survival (Kaplan-Meier; extinct runs are events)",
+        title="Species persistence (Kaplan-Meier with 95% Greenwood CIs)",
         xlabel="Timestep",
-        ylabel="Runs alive (%)",
+        ylabel="Runs still alive (%)",
         ylim=(0, 103),
     )
     axis.legend()
-    table = axis.table(
-        cellText=risk_table,
-        rowLabels=["Sheep", "Wolves", "Both"],
-        colLabels=[str(step) for step in risk_steps],
-        cellLoc="center",
-        rowLoc="center",
-        bbox=[0.0, -0.43, 1.0, 0.25],
-    )
-    table.auto_set_font_size(False)
-    table.set_fontsize(8)
-    axis.set_xlabel("Timestep (number at risk shown below)")
-    figure.subplots_adjust(bottom=0.35)
     _save(figure, stability, "species_survival_curves")
 
     persistence = pd.concat(
@@ -585,7 +571,7 @@ def _plot_existing_metrics(data: pd.DataFrame, figures: Path) -> None:
 
 def _generate_configuration_plots(
     data: pd.DataFrame, figures: Path, analysis_dir: Path
-) -> None:
+) -> dict[str, pd.DataFrame]:
     """Keep the existing analyses scoped to a single parameter configuration."""
     tables = write_analysis_outputs(data, analysis_dir)
     _plot_population(data, figures, tables)
@@ -593,6 +579,7 @@ def _generate_configuration_plots(
     _plot_stability(data, figures, tables)
     _plot_movement(data, figures)
     _plot_existing_metrics(data, figures)
+    return tables
 
 
 def _configuration_slug(name: str) -> str:
@@ -615,29 +602,56 @@ def _plot_configuration_comparison(data: pd.DataFrame, figures: Path) -> None:
     summary_rows = []
     for configuration in configurations:
         config_data = data.loc[data["Configuration"] == configuration]
+        run_finals = final.loc[final["Configuration"] == configuration]
+        surviving_both = (
+            (run_finals["Sheep"] > 0) & (run_finals["Wolves"] > 0)
+        )
+        both_successes = int(surviving_both.sum())
+        both_lower, both_upper = wilson_confidence_interval(
+            both_successes, len(run_finals)
+        )
         for metric in metrics:
             final_values = final.loc[
                 final["Configuration"] == configuration, metric
             ]
+            interval_data = pd.DataFrame(
+                {"Step": 0, metric: final_values.to_numpy()}
+            )
+            interval = mean_confidence_interval(interval_data, metric).iloc[0]
             extinction_rate = np.nan
+            extinction_lower = np.nan
+            extinction_upper = np.nan
             if metric in ("Sheep", "Wolves"):
-                extinction_rate = (
-                    extinction_summary(config_data, metric)["extinct"].mean() * 100
+                extinct_count = int(
+                    extinction_summary(config_data, metric)["extinct"].sum()
                 )
-            standard_deviation = final_values.std()
+                extinction_rate = extinct_count / len(final_values) * 100
+                extinction_lower, extinction_upper = (
+                    value * 100
+                    for value in wilson_confidence_interval(
+                        extinct_count, len(final_values)
+                    )
+                )
             summary_rows.append(
                 {
                     "Configuration": configuration,
                     "Metric": metric,
                     "Runs": final_values.count(),
+                    "Final timestep": int(config_data["Step"].max()),
                     "Final mean": final_values.mean(),
-                    "Final standard deviation": standard_deviation,
-                    "Final mean CI95": (
-                        1.96 
-                        * (0 if pd.isna(standard_deviation) else standard_deviation)
-                        / np.sqrt(final_values.count())
-                    ),
+                    "Final standard deviation": final_values.std(),
+                    "Final mean 95% CI lower": interval["ci95_lower"],
+                    "Final mean 95% CI upper": interval["ci95_upper"],
                     "Extinction rate (%)": extinction_rate,
+                    "Extinction rate 95% CI lower (%)": extinction_lower,
+                    "Extinction rate 95% CI upper (%)": extinction_upper,
+                    "Both species survival (%)": (
+                        both_successes / len(run_finals) * 100
+                        if len(run_finals)
+                        else np.nan
+                    ),
+                    "Both species survival 95% CI lower (%)": both_lower * 100,
+                    "Both species survival 95% CI upper (%)": both_upper * 100,
                 }
             )
     pd.DataFrame(summary_rows).to_csv(
@@ -661,28 +675,145 @@ def _plot_configuration_comparison(data: pd.DataFrame, figures: Path) -> None:
                 alpha=0.15,
             )
         axis.set(
-            title=f"{metric} trajectories by configuration (95% CI)",
-            xlabel="Timestep",
+            title=f"{metric} trajectories by configuration (95% CI across runs)",
+            xlabel="Timestep (configurations may have different endpoints)",
             ylabel=metric,
         )
         axis.legend()
         _save(figure, figures, f"{metric.lower()}_trajectories")
 
         figure, axis = plt.subplots(
-            figsize=(max(7, len(configurations) * 1.5), 4)
+            figsize=(max(9, len(configurations) * 2.2), 5)
         )
         values = [
             final.loc[final["Configuration"] == name, metric].dropna()
             for name in configurations
         ]
-        axis.boxplot(values, tick_labels=configurations, showmeans=True)
-        axis.tick_params(axis="x", labelrotation=25)
+        horizons = [
+            int(data.loc[data["Configuration"] == name, "Step"].max())
+            for name in configurations
+        ]
+        labels = [
+            f"{name.replace('_', ' ')}\n(t={horizon})"
+            for name, horizon in zip(configurations, horizons)
+        ]
+        axis.boxplot(values, tick_labels=labels, showmeans=True)
+        axis.tick_params(axis="x", labelrotation=20, labelsize=8)
         axis.set(
-            title=f"Final {metric} by configuration",
-            xlabel="Parameter configuration",
+            title=f"Final {metric} at each configuration's endpoint",
+            xlabel="Configuration (final timestep)",
             ylabel=f"Final {metric}",
         )
         _save(figure, figures, f"{metric.lower()}_final_comparison")
+
+
+def _plot_factorial_comparisons(
+    data: pd.DataFrame, figures: Path, tables: dict[str, pd.DataFrame]
+) -> None:
+    """Plot cell-level coexistence and paired survival curves for two factors."""
+    if not tables or tables["factorial_cell_summary"].empty:
+        return
+
+    cells = tables["factorial_cell_summary"]
+    factor_columns = [
+        column
+        for column in cells.columns
+        if column.startswith("param_")
+    ]
+    if len(factor_columns) != 2:
+        return
+    factor_a, factor_b = factor_columns
+    directory = figures / "factorial_comparison"
+    comparison_horizon = int(cells["Comparison horizon"].iloc[0])
+
+    for x_factor, line_factor in ((factor_b, factor_a), (factor_a, factor_b)):
+        figure, axis = plt.subplots(figsize=(8, 5))
+        for line_index, line_level in enumerate(sorted(cells[line_factor].unique())):
+            selected = cells.loc[cells[line_factor] == line_level].sort_values(
+                x_factor
+            )
+            means = selected["Both species survive (%)"]
+            lower = selected["95% CI lower Both species survive (%)"]
+            upper = selected["95% CI upper Both species survive (%)"]
+            axis.errorbar(
+                selected[x_factor],
+                means,
+                yerr=[means - lower, upper - means],
+                marker="o",
+                capsize=3,
+                label=f"{line_factor.removeprefix('param_')}={line_level:g}",
+                color=plt.get_cmap("tab10")(line_index),
+            )
+        axis.set(
+            title=f"Both-species survival at common horizon (step {comparison_horizon})",
+            xlabel=x_factor.removeprefix("param_").replace("_", " "),
+            ylabel="Runs with both species alive (%)",
+            ylim=(0, 105),
+        )
+        axis.legend(title=line_factor.removeprefix("param_").replace("_", " "))
+        _save(
+            figure,
+            directory,
+            f"coexistence_by_{x_factor.removeprefix('param_')}",
+        )
+
+    grass_factor = (
+        "param_initial_grass_patches"
+        if "param_initial_grass_patches" in data
+        else factor_a
+    )
+    regrowth_factor = factor_b if grass_factor == factor_a else factor_a
+    grass_levels = sorted(data[grass_factor].dropna().unique())
+    regrowth_levels = sorted(data[regrowth_factor].dropna().unique())
+    figure, axes = plt.subplots(
+        1,
+        len(grass_levels),
+        figsize=(5 * len(grass_levels), 4.5),
+        sharey=True,
+        squeeze=False,
+    )
+    axes = axes[0]
+    for axis, grass_level in zip(axes, grass_levels):
+        selected_data = data.loc[data[grass_factor] == grass_level]
+        for line_index, regrowth_level in enumerate(regrowth_levels):
+            configuration = selected_data.loc[
+                selected_data[regrowth_factor] == regrowth_level,
+                "Configuration",
+            ].drop_duplicates()
+            if len(configuration) != 1:
+                continue
+            config_data = selected_data.loc[
+                selected_data["Configuration"] == configuration.iloc[0]
+            ]
+            both = config_data[["Run ID", "Seed", "Step", "Sheep", "Wolves"]].copy()
+            both["Both species"] = (
+                (both["Sheep"] > 0) & (both["Wolves"] > 0)
+            ).astype(int)
+            survival = kaplan_meier_summary(both, "Both species")
+            axis.step(
+                survival["Step"],
+                survival["Survival percentage"],
+                where="post",
+                label=f"{regrowth_factor.removeprefix('param_')}={regrowth_level:g}",
+                color=plt.get_cmap("tab10")(line_index),
+            )
+            axis.fill_between(
+                survival["Step"],
+                survival["95% CI lower"] * 100,
+                survival["95% CI upper"] * 100,
+                step="post",
+                color=plt.get_cmap("tab10")(line_index),
+                alpha=0.12,
+            )
+        axis.set(
+            title=f"{grass_factor.removeprefix('param_')}={grass_level:g}",
+            xlabel="Timestep",
+            ylim=(0, 103),
+        )
+    axes[0].set_ylabel("Runs with both species alive (%)")
+    axes[-1].legend(title=regrowth_factor.removeprefix("param_").replace("_", " "))
+    figure.suptitle("Coexistence persistence by regeneration and initial grass")
+    _save(figure, directory, "coexistence_survival_by_regrowth")
 
 
 def generate_all_plots(experiment_dir: Path) -> None:
@@ -696,16 +827,27 @@ def generate_all_plots(experiment_dir: Path) -> None:
         _generate_configuration_plots(data, figures, experiment_dir / "analysis")
         return
 
+    survival_tables = []
     for index, configuration in enumerate(configurations, 1):
         slug = f"{index:02d}_{_configuration_slug(configuration)}"
-        _generate_configuration_plots(
+        tables = _generate_configuration_plots(
             data.loc[data["Configuration"] == configuration],
             figures / "configurations" / slug,
             experiment_dir / "analysis" / "configurations" / slug,
         )
+        survival_tables.append(tables["survival_curves"])
+    analysis_dir = experiment_dir / "analysis"
+    analysis_dir.mkdir(parents=True, exist_ok=True)
+    pd.concat(survival_tables, ignore_index=True).to_csv(
+        analysis_dir / "survival_curves.csv", index=False
+    )
+    factorial_tables = build_factorial_comparison_tables(data)
+    for name, table in factorial_tables.items():
+        table.to_csv(analysis_dir / f"{name}.csv", index=False)
     _plot_configuration_comparison(
         data, figures / "configuration_comparison"
     )
+    _plot_factorial_comparisons(data, figures, factorial_tables)
 
 
 def _latest_experiment(output_root: Path) -> Path:

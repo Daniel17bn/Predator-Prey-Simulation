@@ -3,6 +3,7 @@ import pandas as pd
 import pytest
 from analysis import (
     build_analysis_tables,
+    build_factorial_comparison_tables,
     kaplan_meier_summary,
     mean_confidence_interval,
 )
@@ -72,6 +73,66 @@ def test_survival_curve_uses_extinction_events_and_correct_risk_set():
     assert survival.loc[1, "Extinctions at timestep"] == 1
     assert survival.loc[1, "Survival percentage"] == 50
     assert survival.loc[2, "Number at risk"] == 1
+    assert 0 <= survival.loc[1, "95% CI lower"] <= 0.5
+    assert 0.5 <= survival.loc[1, "95% CI upper"] <= 1
+
+
+def test_analysis_saves_coexistence_survival_and_run_duration():
+    tables = build_analysis_tables(small_experiment())
+
+    both_survival = tables["survival_curves"].loc[
+        lambda curve: curve["Species"] == "Both species"
+    ].set_index("Step")
+    runs = tables["per_run_summary"]
+
+    assert both_survival.loc[1, "Survival percentage"] == 0
+    assert both_survival.loc[1, "Number at risk"] == 2
+    assert runs["Coexistence ended timestep"].tolist() == [1, 1]
+    assert runs[
+        "Coexistence duration (steps; capped at horizon)"
+    ].tolist() == [1, 1]
+
+
+def test_factorial_comparisons_use_shared_seed_paired_differences():
+    rows = []
+    cells = {
+        (100, 5): [True, False, True],
+        (200, 5): [False, False, False],
+        (100, 10): [True, True, False],
+        (200, 10): [True, False, False],
+    }
+    for cell_index, ((grass, regrowth), outcomes) in enumerate(cells.items()):
+        for seed, survives in enumerate(outcomes, 1):
+            for step in (0, 1):
+                alive = survives or step == 0
+                rows.append(
+                    {
+                        "Run ID": cell_index * 10 + seed,
+                        "Seed": seed,
+                        "Step": step,
+                        "Sheep": 1,
+                        "Wolves": int(alive),
+                        "Configuration": f"grass_{grass}_regrowth_{regrowth}",
+                        "param_initial_grass_patches": grass,
+                        "param_grass_regrowth_time": regrowth,
+                    }
+                )
+    tables = build_factorial_comparison_tables(pd.DataFrame(rows))
+    effects = tables["factorial_effects"]
+    contrast = effects.loc[
+        (effects["Factor"] == "initial_grass_patches")
+        & (effects["Other factor level"] == 5)
+        & (effects["Level A"] == 100)
+        & (effects["Level B"] == 200)
+        & (effects["Metric"] == "Both species survive (%)")
+    ].iloc[0]
+
+    assert len(tables["factorial_cell_summary"]) == 4
+    assert contrast["Paired runs"] == 3
+    assert contrast["Difference (B minus A)"] == pytest.approx(-200 / 3)
+    assert contrast["95% bootstrap CI lower"] <= contrast[
+        "Difference (B minus A)"
+    ] <= contrast["95% bootstrap CI upper"]
 
 
 def test_analysis_rejects_nonzero_population_after_extinction():
